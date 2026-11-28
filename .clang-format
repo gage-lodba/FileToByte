@@ -1,9 +1,10 @@
 ---
-# Canonical style: Google — matches the VulkanWindow submodule so both halves
-# of the project format identically. Kept as BasedOnStyle (not a full
-# --dump-config) so it parses across clang-format versions: CI pins
-# clang-format-18, but newer local versions read this without erroring on keys
-# they don't recognise. Reformat with: clang-format-18 -i.
+# Canonical style: Google — the same base style as the VulkanWindow submodule.
+# Pointer alignment is pinned locally (see below) because the submodule leaves
+# it derived, so the two trees are not byte-identical on pointer spacing. Kept
+# as BasedOnStyle (not a full --dump-config) so it parses across clang-format
+# versions: CI pins clang-format-18, but newer local versions read this without
+# erroring on keys they don't recognise. Reformat with: clang-format-18 -i.
 #
 # Pointer alignment is pinned explicitly on purpose. clang-format 21 changed the
 # Google style's derived alignment (DerivePointerAlignment: false,

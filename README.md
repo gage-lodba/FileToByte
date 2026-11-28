@@ -20,12 +20,16 @@ You can download the latest binaries from [Releases](https://github.com/gage-lod
 
 ## Usage
 
-1. Enter an **Array Name** (the C symbol prefix, e.g. `myfont`) and the
-   **File Path** to convert. Paths are treated as UTF-8, so non-ASCII names work.
-2. Pick the output **Encoding**.
-3. Click **Convert**.
-4. Click **Copy to clipboard**, or enter an **Output Path** and click
-   **Save to file** to write the generated header directly.
+1. Choose the **File Path** to convert: type it, click **Browse...**, or drag
+   the file onto the window. Paths are treated as UTF-8, so non-ASCII names
+   work.
+2. The **Array Name** (the C symbol prefix) is filled in from the file name,
+   e.g. `My Font.ttf` becomes `My_Font`; type your own to override it.
+3. Pick the output **Encoding**.
+4. Click **Convert**. Conversion runs in the background, so the window stays
+   responsive.
+5. Click **Copy to clipboard**, or enter an **Output Path** (or **Browse...**)
+   and click **Save to file** to write the generated header directly.
 
 The result box is read-only; conversion errors and save confirmations appear in
 a status line above it.
@@ -35,9 +39,20 @@ Notes and limits:
 - The input file is compressed with `stb_compress` and then encoded, so the
   output stays compact. Inputs are limited to **16 MiB**; larger files are
   rejected with an explanatory message instead of exhausting memory.
+- Only regular files can be converted; directories, pipes and devices are
+  rejected.
 - The Array Name must be a valid C identifier (`[A-Za-z][A-Za-z0-9_]*`).
-- Changing the encoding after a successful conversion re-runs it, so the output
-  always matches the selected encoding.
+- Changing the encoding after a successful conversion re-encodes the same file
+  and name, so the output always matches the selected encoding. If you edit
+  the File Path or Array Name afterwards, a note warns that the output is out
+  of date until you press **Convert** again.
+- Outputs over 1 MiB are shown truncated in the result box; **Copy** and
+  **Save** always use the full output.
+- **Save to file** asks before replacing an existing file, refuses to
+  overwrite the input file, and writes through a temporary file so a failed
+  save never leaves a half-written header behind.
+- **Browse...** uses the native dialog on Windows; on Linux it needs `zenity`
+  or `kdialog` installed (otherwise type the path).
 - The generated arrays match Dear ImGui's
   `AddFontFromMemoryCompressed*TTF` loaders.
 
@@ -107,8 +122,8 @@ cmake --build build --config Release
 ## Tests
 
 The converter has a self-contained test suite (`tests/`) covering round-trips
-for all three encodings, error mapping, path handling, the input-size cap and
-concurrent conversions:
+for all three encodings, error mapping, path handling, the input-size cap,
+concurrent conversions, non-regular inputs, and the save logic:
 
 ```bash
 # Single-config generators (Ninja, Makefiles)
