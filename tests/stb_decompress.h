@@ -1,9 +1,10 @@
 // Decompressor and Base85 decoder used by the FileToByte converter tests.
 //
-// Extracted verbatim from the pinned upstream Dear ImGui copy in this repo:
+// Extracted verbatim from the pinned upstream Dear ImGui copy in this repo
+// (Dear ImGui v1.92.9b-docking, commit b48d1af):
 //   deps/VulkanWindow/deps/ImGui/imgui_draw.cpp
-//     - stb_decompress_length / stb_decompress:  lines 6229-6337
-//     - Decode85Byte / Decode85:                 lines 3141-3151
+//     - stb_decompress_length / stb_decompress:  lines 6262-6370
+//     - Decode85Byte / Decode85:                 lines 3156-3166
 // The stb decompressor is public-domain stb.h code by Sean Barrett
 // (https://github.com/nothings/stb); the Decode85 helper is Dear ImGui
 // (MIT-licensed, deps/VulkanWindow/deps/ImGui/LICENSE.txt). The only edits are
@@ -15,7 +16,7 @@
 
 namespace ftbtest {
 
-// ---- stb_decompress (imgui_draw.cpp:6229-6337) ----
+// ---- stb_decompress (imgui_draw.cpp:6262-6370) ----
 inline unsigned int stb_decompress_length(const unsigned char *input) {
   return (input[8] << 24) + (input[9] << 16) + (input[10] << 8) + input[11];
 }
@@ -153,7 +154,7 @@ inline unsigned int stb_decompress(unsigned char *output,
 #undef stb__in3
 #undef stb__in4
 
-// ---- Base85 decoder (imgui_draw.cpp:3141-3151) ----
+// ---- Base85 decoder (imgui_draw.cpp:3156-3166) ----
 inline unsigned int Decode85Byte(char c) {
   return c >= '\\' ? (unsigned int)(c - 36) : (unsigned int)(c - 35);
 }

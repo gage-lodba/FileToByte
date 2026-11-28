@@ -174,7 +174,7 @@ jobs:
         with:
           key: ${{ github.job }}
 
-      - name: Configure (Debug compiles in the validation layer)
+      - name: Configure (Debug build)
         run: |
           cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
@@ -207,7 +207,11 @@ jobs:
           ls /usr/share/vulkan/explicit_layer.d/ | grep -qi validation \
             || { echo "::error::validation layer manifest not installed"; exit 1; }
 
-          VULKANWINDOW_MAX_FRAMES=10 VULKANWINDOW_VALIDATION_ABORT=1 \
+          # VULKANWINDOW_VALIDATION=1 forces the layer on: since VulkanWindow
+          # 0.5.0 validation is a runtime decision, so don't rely on the Debug
+          # build type alone to enable it.
+          VULKANWINDOW_MAX_FRAMES=10 VULKANWINDOW_VALIDATION=1 \
+            VULKANWINDOW_VALIDATION_ABORT=1 \
             xvfb-run -a ./build-debug/FileToByte
 
   format:
