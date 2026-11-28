@@ -1,6 +1,7 @@
 # Converter test suite. Included by the top-level CMakeLists (enable_testing()
 # + add_subdirectory(tests)); also usable from a standalone test build.
-add_executable(FileToByteTests test_convert.cpp ../source/FTB.cpp)
+add_executable(FileToByteTests test_convert.cpp ../source/FTB.cpp
+  ../source/FileOps.cpp)
 
 target_include_directories(FileToByteTests PRIVATE ../source)
 target_compile_features(FileToByteTests PRIVATE cxx_std_23)
@@ -19,3 +20,6 @@ else()
 endif()
 
 add_test(NAME convert COMMAND FileToByteTests)
+# A regression in the FIFO check would block Convert() forever; fail the test
+# instead of hanging CI until the job timeout.
+set_tests_properties(convert PROPERTIES TIMEOUT 120)

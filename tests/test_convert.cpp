@@ -10,7 +10,11 @@
 //   * path error mapping (empty/nonexistent/directory) and UTF-8/non-ASCII
 //   names,
 //   * the kMaxInputSize cap (sparse file, rejected without reading),
-//   * thread safety (8 threads x 20 concurrent Convert calls vs golden output).
+//   * thread safety (8 threads x 20 concurrent Convert calls vs golden output),
+//   * non-regular inputs (FIFO, devices) rejected without blocking, symlinks
+//   followed,
+//   * the FileOps helpers: PathFromUtf8, ArrayNameFromPath and SaveOutput
+//   (atomic replace, overwrite confirmation, same-as-input refusal).
 //
 // Run directly (cd tests && FileToByteTests) or through CTest; exit code 0
 // means all checks passed.
@@ -23,15 +27,23 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 #include "FTB.h"
+#include "FileOps.h"
 #include "encoding_parsers.h"
 #include "stb_decompress.h"
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -83,10 +95,16 @@ class TempDir {
   bool ok_ = false;
 };
 
-// Interprets UTF-8 bytes as a native path (same conversion Convert() uses).
-fs::path PathFromUtf8(std::string_view utf8) {
-  const auto *begin = reinterpret_cast<const char8_t *>(utf8.data());
-  return {std::u8string(begin, begin + utf8.size())};
+// Converts a native path to UTF-8 bytes (the form Convert()/SaveOutput take).
+std::string ToUtf8(const fs::path &path) {
+  const std::u8string utf8 = path.u8string();
+  return {utf8.begin(), utf8.end()};
+}
+
+std::string ReadFile(const fs::path &path) {
+  std::ifstream file(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(file),
+          std::istreambuf_iterator<char>()};
 }
 
 bool WriteFile(const fs::path &path, const std::vector<unsigned char> &bytes) {
@@ -184,6 +202,9 @@ void TestMessageStrings() {
   const MessageCase cases[] = {
       {.error = ConvertError::None, .message = ""},
       {.error = ConvertError::FileOpen, .message = "File failed to open"},
+      {.error = ConvertError::NotRegularFile,
+       .message = "Not a regular file (directories, pipes and devices are not "
+                  "supported)"},
       {.error = ConvertError::FileSize,
        .message = "Failed to determine file size"},
       {.error = ConvertError::FileRead, .message = "Failed to read file"},
@@ -266,7 +287,7 @@ void TestPathErrors(const fs::path &temp_dir) {
       {.path = (temp_dir / "does_not_exist_12345.bin").string(),
        .expected = ConvertError::FileOpen},
       {.path = temp_dir.string(),  // directory
-       .expected = ConvertError::FileOpen},
+       .expected = ConvertError::NotRegularFile},
   };
   for (const PathCase &c : cases) {
     const ConvertResult result = Convert(c.path, "img");
@@ -431,7 +452,7 @@ void TestNonAsciiPaths(const fs::path &temp_dir) {
     // Build the path as UTF-8 bytes directly: converting a non-ASCII fs::path
     // back to a narrow string is lossy on Windows (ACP conversion).
     const std::string utf8_path = temp_dir.string() + "/" + name;
-    const fs::path native_path = PathFromUtf8(utf8_path);
+    const fs::path native_path = PathFromUtf8(utf8_path).value_or(fs::path{});
     if (!WriteFile(native_path, payload)) {
       Check(false, "write non-ASCII input file: " + name);
       continue;
@@ -526,6 +547,175 @@ void TestThreadSafety(const fs::path &temp_dir) {
         "concurrent Convert output matches sequential golden output");
 }
 
+void TestSpecialFiles(const fs::path &temp_dir) {
+  std::cout << "[test] non-regular inputs and symlinks\n";
+#ifndef _WIN32
+  // A FIFO with no writer: opening it would block forever, so Convert() must
+  // reject it from its file type alone (the CTest TIMEOUT catches a hang).
+  const fs::path fifo = temp_dir / "pipe.fifo";
+  if (mkfifo(fifo.c_str(), 0600) == 0) {
+    const ConvertResult result = Convert(ToUtf8(fifo), "img");
+    Check(result.error == ConvertError::NotRegularFile,
+          "FIFO is rejected as NotRegularFile without blocking");
+    std::error_code error;
+    fs::remove(fifo, error);
+  } else {
+    Check(false, "create FIFO for the special-file test");
+  }
+
+  // Character devices report a size of 0; they used to "convert" to an empty
+  // stream.
+  for (const char *device : {"/dev/zero", "/dev/null"}) {
+    std::error_code error;
+    if (!fs::exists(device, error)) continue;
+    const ConvertResult result = Convert(device, "img");
+    Check(result.error == ConvertError::NotRegularFile,
+          std::string("device is rejected as NotRegularFile: ") + device);
+  }
+
+  // A symlink to a regular file is followed and converts like the file.
+  const fs::path target = temp_dir / "link_target.bin";
+  const fs::path link = temp_dir / "link.bin";
+  const std::vector<unsigned char> payload = RandomBytes(1000, 0x51ULL);
+  std::error_code link_error;
+  if (WriteFile(target, payload)) {
+    fs::create_symlink(target, link, link_error);
+  }
+  if (!link_error) {
+    const ConvertResult via_link = Convert(ToUtf8(link), "img");
+    const ConvertResult direct = Convert(ToUtf8(target), "img");
+    Check(via_link.ok() && via_link.source == direct.source,
+          "symlink to a regular file converts like the file itself");
+  } else {
+    Check(false, "create symlink for the special-file test");
+  }
+#else
+  (void)temp_dir;
+  // NUL is Windows' null device.
+  Check(Convert("NUL", "img").error != ConvertError::None,
+        "the NUL device is rejected");
+#endif
+}
+
+void TestPathFromUtf8() {
+  std::cout << "[test] PathFromUtf8\n";
+  const std::optional<fs::path> empty = PathFromUtf8("");
+  Check(empty.has_value() && empty->empty(), "empty input -> empty path");
+  const std::optional<fs::path> ascii = PathFromUtf8("dir/file.bin");
+  Check(ascii && ascii->filename() == "file.bin", "ASCII path round-trips");
+  const std::optional<fs::path> cafe = PathFromUtf8("caf\xc3\xa9.bin");
+  Check(cafe && ToUtf8(*cafe) == "caf\xc3\xa9.bin",
+        "non-ASCII path round-trips through UTF-8");
+#ifdef _WIN32
+  Check(!PathFromUtf8("\xff\xfe").has_value(),
+        "invalid UTF-8 -> nullopt instead of throwing");
+#endif
+}
+
+void TestArrayNameFromPath() {
+  std::cout << "[test] ArrayNameFromPath\n";
+  struct NameCase {
+    const char *path;
+    const char *expected;
+  };
+  const NameCase cases[] = {
+      {.path = "font.ttf", .expected = "font"},
+      {.path = "assets/My Font-Bold.ttf", .expected = "My_Font_Bold"},
+      {.path = R"(C:\Users\me\icon.png)", .expected = "icon"},
+      {.path = "archive.tar.gz", .expected = "archive_tar"},
+      {.path = "1st.bin", .expected = "file_1st"},
+      {.path = "_hidden.bin", .expected = "file__hidden"},
+      {.path = ".bashrc", .expected = "bashrc"},
+      {.path = "caf\xc3\xa9.bin", .expected = "caf"},
+      {.path = "dir/", .expected = "data"},
+      {.path = "", .expected = "data"},
+      {.path = "---.bin", .expected = "data"},
+      {.path = "noext", .expected = "noext"},
+  };
+  for (const NameCase &c : cases) {
+    const std::string name = ArrayNameFromPath(c.path);
+    Check(name == c.expected, std::string("ArrayNameFromPath(\"") + c.path +
+                                  "\") == \"" + c.expected + "\" (got \"" +
+                                  name + "\")");
+  }
+  // Whatever it derives must be accepted by Convert()'s validator.
+  for (const NameCase &c : cases) {
+    const ConvertResult result = Convert("", ArrayNameFromPath(c.path));
+    Check(result.error != ConvertError::InvalidArrayName,
+          std::string("derived name is a valid identifier: ") + c.path);
+  }
+}
+
+void TestSaveOutput(const fs::path &temp_dir) {
+  std::cout << "[test] SaveOutput\n";
+  const fs::path dir = temp_dir / "save";
+  std::error_code error;
+  fs::create_directories(dir, error);
+  Check(!error, "create save test directory");
+
+  const fs::path input = dir / "input.bin";
+  const fs::path output = dir / "out.h";
+  Check(WriteFile(input, RandomBytes(64, 0x77ULL)), "write save-test input");
+  const std::string input_utf8 = ToUtf8(input);
+  const std::string output_utf8 = ToUtf8(output);
+
+  Check(SaveOutput("", "x", input_utf8, false) == SaveStatus::EmptyPath,
+        "empty output path -> EmptyPath");
+  Check(
+      SaveOutput(ToUtf8(dir), "x", input_utf8, true) == SaveStatus::IsDirectory,
+      "directory output path -> IsDirectory");
+  Check(SaveOutput(ToUtf8(dir / "missing_dir" / "out.h"), "x", input_utf8,
+                   true) == SaveStatus::OpenFailed,
+        "output in a missing directory -> OpenFailed");
+
+  // Writing over the input is refused even with overwrite, and even when the
+  // path is spelled differently.
+  const std::string before = ReadFile(input);
+  Check(
+      SaveOutput(input_utf8, "x", input_utf8, true) == SaveStatus::SameAsInput,
+      "output == input -> SameAsInput");
+  Check(SaveOutput(ToUtf8(dir / "." / "input.bin"), "x", input_utf8, true) ==
+            SaveStatus::SameAsInput,
+        "output == input via another spelling -> SameAsInput");
+  Check(ReadFile(input) == before, "refused save leaves the input untouched");
+
+  Check(SaveOutput(output_utf8, "first", input_utf8, false) == SaveStatus::Ok,
+        "new file is written");
+  Check(ReadFile(output) == "first", "new file has the data");
+
+  Check(SaveOutput(output_utf8, "second", input_utf8, false) ==
+            SaveStatus::Exists,
+        "existing file without overwrite -> Exists");
+  Check(ReadFile(output) == "first", "Exists leaves the file untouched");
+
+  Check(SaveOutput(output_utf8, "second", input_utf8, true) == SaveStatus::Ok,
+        "existing file with overwrite is replaced");
+  Check(ReadFile(output) == "second", "replaced file has the new data");
+
+  // An empty input path skips the same-file check.
+  Check(SaveOutput(output_utf8, "third", "", true) == SaveStatus::Ok,
+        "empty input path skips the same-file check");
+
+  // No temporary siblings are left behind.
+  bool leftovers = false;
+  for (const fs::directory_entry &entry : fs::directory_iterator(dir, error)) {
+    if (entry.path().filename().string().find(".ftb-tmp-") !=
+        std::string::npos) {
+      leftovers = true;
+    }
+  }
+  Check(!leftovers, "no temporary files are left in the output directory");
+
+  for (const SaveStatus status :
+       {SaveStatus::Ok, SaveStatus::EmptyPath, SaveStatus::InvalidPath,
+        SaveStatus::IsDirectory, SaveStatus::SameAsInput, SaveStatus::Exists,
+        SaveStatus::OpenFailed, SaveStatus::WriteFailed,
+        SaveStatus::RenameFailed}) {
+    Check(SaveStatusMessage(status) != nullptr,
+          "SaveStatusMessage is never nullptr");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -552,6 +742,10 @@ int main() {
   TestSizeCap(temp_dir.path());
   TestNonAsciiPaths(temp_dir.path());
   TestThreadSafety(temp_dir.path());
+  TestSpecialFiles(temp_dir.path());
+  TestPathFromUtf8();
+  TestArrayNameFromPath();
+  TestSaveOutput(temp_dir.path());
 
   std::cout << "FileToByteTests: " << g_checks << " checks, " << g_failures
             << " failures\n";
