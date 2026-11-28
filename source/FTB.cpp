@@ -6,6 +6,7 @@
  */
 #include "FTB.h"
 
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <iomanip>
 #include <ios>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -23,11 +25,16 @@
 #include <utility>
 #include <vector>
 
+#include "FileOps.h"
+
 using stb_uint = unsigned int;
 using stb_uchar = unsigned char;
-stb_uint stb_compress(stb_uchar *out, stb_uchar *in, stb_uint len);
 
 namespace {
+
+// Defined at the bottom of this file. Internal linkage: only Convert() uses it,
+// so it cannot clash with another stb_compress at link time.
+stb_uint stb_compress(stb_uchar *out, stb_uchar *in, stb_uint len);
 
 // --- Validation and error helpers. ---
 
@@ -53,14 +60,27 @@ ConvertResult MakeError(ConvertError error) {
   return result;
 }
 
-// Interprets `utf8` as UTF-8 and builds a native path. std::filesystem converts
-// to the wide native string on Windows, so opening the returned path makes the
-// CRT use the wide API and non-ASCII file names work.
-std::filesystem::path PathFromUtf8(std::string_view utf8) {
-  if (utf8.empty()) return {};
-  const auto *begin = reinterpret_cast<const char8_t *>(utf8.data());
-  return {std::u8string(begin, begin + utf8.size())};
-}
+// "File is too large (maximum is <N> MiB)", built at compile time from
+// kMaxInputSize so the message cannot drift from the actual limit. Stored at
+// namespace scope so message() can hand out a static-lifetime pointer.
+constexpr std::size_t kMiB = 1024u * 1024u;
+static_assert(kMaxInputSize % kMiB == 0, "kMaxInputSize must be whole MiB");
+
+constexpr auto kTooLargeMessage = [] {
+  constexpr std::string_view kPrefix = "File is too large (maximum is ";
+  constexpr std::string_view kSuffix = " MiB)";
+  std::array<char, 64> text{};
+  std::size_t n = 0;
+  for (const char c : kPrefix) text[n++] = c;
+  std::array<char, 20> digits{};
+  std::size_t count = 0;
+  for (std::size_t v = kMaxInputSize / kMiB; v != 0; v /= 10) {
+    digits[count++] = static_cast<char>('0' + v % 10);
+  }
+  while (count != 0) text[n++] = digits[--count];
+  for (const char c : kSuffix) text[n++] = c;
+  return text;
+}();
 
 // --- Per-encoding emitters. Each appends one declaration for `symbol`,
 // covering `compressed_sz` bytes of `compressed` (which is zero-padded out to
@@ -146,12 +166,15 @@ const char *ConvertResult::message() const noexcept {
       return "";
     case ConvertError::FileOpen:
       return "File failed to open";
+    case ConvertError::NotRegularFile:
+      return "Not a regular file (directories, pipes and devices are not "
+             "supported)";
     case ConvertError::FileSize:
       return "Failed to determine file size";
     case ConvertError::FileRead:
       return "Failed to read file";
     case ConvertError::TooLarge:
-      return "File is too large (maximum is 16 MiB)";
+      return kTooLargeMessage.data();
     case ConvertError::InvalidArrayName:
       return "Array name must be a C identifier: [A-Za-z][A-Za-z0-9_]*";
     case ConvertError::OutOfMemory:
@@ -170,23 +193,26 @@ ConvertResult Convert(std::string_view file_path, std::string_view array_name,
     return MakeError(ConvertError::InvalidArrayName);
   }
 
-  std::filesystem::path fs_path;
-  try {
-    fs_path = PathFromUtf8(file_path);
-  } catch (...) {
-    // Unrepresentable/invalid UTF-8 path bytes.
+  // Unrepresentable/invalid UTF-8 path bytes cannot name a file.
+  const std::optional<std::filesystem::path> fs_path = PathFromUtf8(file_path);
+  if (!fs_path || fs_path->empty()) return MakeError(ConvertError::FileOpen);
+
+  // Check the file type *before* opening: opening a FIFO blocks until a writer
+  // appears (hanging the caller forever), and devices such as /dev/zero report
+  // a size of 0 and would "convert" to empty output. status() follows
+  // symlinks, so a link to a regular file is still accepted.
+  std::error_code status_error;
+  const std::filesystem::file_status status =
+      std::filesystem::status(*fs_path, status_error);
+  if (status_error || !std::filesystem::exists(status)) {
     return MakeError(ConvertError::FileOpen);
   }
+  if (!std::filesystem::is_regular_file(status)) {
+    return MakeError(ConvertError::NotRegularFile);
+  }
 
-  std::ifstream file(fs_path, std::ios::in | std::ios::binary);
+  std::ifstream file(*fs_path, std::ios::in | std::ios::binary);
   if (!file.is_open()) return MakeError(ConvertError::FileOpen);
-
-  // POSIX lets a directory be opened as a stream; reject it explicitly so the
-  // caller gets FileOpen instead of a confusing read failure.
-  std::error_code is_directory_error;
-  if (std::filesystem::is_directory(fs_path, is_directory_error)) {
-    return MakeError(ConvertError::FileOpen);
-  }
 
   file.seekg(0, std::ios::end);
   const std::streamsize data_sz = file.tellg();
@@ -198,16 +224,16 @@ ConvertResult Convert(std::string_view file_path, std::string_view array_name,
   if (!file) return MakeError(ConvertError::FileRead);
 
   try {
-    // Worst-case compressed size, then zero-pad the tail so the 32-bit reads in
-    // the U32/Base85 emitters never read past the compressed data. The size cap
-    // above keeps every one of these buffers bounded.
+    // The compressor never reads past `size` input bytes, so the input needs no
+    // padding. The size cap above keeps every buffer here bounded.
     const auto size = static_cast<std::size_t>(data_sz);
-    std::vector<char> data(size + 4);
-    if (!file.read(data.data(), data_sz)) {
+    std::vector<char> data(size);
+    if (size != 0 && !file.read(data.data(), data_sz)) {
       return MakeError(ConvertError::FileRead);
     }
-    std::memset(data.data() + size, 0, 4);
 
+    // Worst-case compressed size. The tail past the stream is zeroed below so
+    // the 32-bit reads in the U32/Base85 emitters never see stale bytes.
     const std::size_t maxlen = size + 512 + (size >> 2) + sizeof(int);
     std::vector<char> compressed(maxlen);
     const stb_uint compressed_u32 =
@@ -346,9 +372,10 @@ static void outliterals(CompressorState &state, stb_uchar *in, int numlit) {
     numlit -= 65536;
   }
 
-  if (numlit == 0)
-    ;
-  else if (numlit <= 32)
+  // Nothing to emit (also avoids memcpy from a null pointer for empty input).
+  if (numlit == 0) return;
+
+  if (numlit <= 32)
     stb_out(state, 0x000020 + numlit - 1);
   else if (numlit <= 2048)
     stb_out2(state, 0x000800 + numlit - 1);
@@ -467,6 +494,10 @@ static int stb_compress_chunk(CompressorState &state, stb_uchar *history,
     }
   }
 
+#undef STB__TRY
+#undef stb__nc
+#undef STB__SCRAMBLE
+
   if (q - start < length) q = start + length;
 
   *pending_literals = static_cast<int>(q - lit_start);
@@ -475,6 +506,10 @@ static int stb_compress_chunk(CompressorState &state, stb_uchar *history,
       stb_adler32(state.running_adler, start, static_cast<stb_uint>(q - start));
   return static_cast<int>(q - start);
 }
+
+#undef stb__hc
+#undef stb__hc2
+#undef stb__hc3
 
 static int stb_compress_inner(CompressorState &state, stb_uchar *input,
                               stb_uint length) {
@@ -507,8 +542,6 @@ static int stb_compress_inner(CompressorState &state, stb_uchar *input,
   return 1;
 }
 
-}  // namespace
-
 stb_uint stb_compress(stb_uchar *out, stb_uchar *input, stb_uint length) {
   CompressorState state{.out = out, .running_adler = 0};
 
@@ -516,3 +549,5 @@ stb_uint stb_compress(stb_uchar *out, stb_uchar *input, stb_uint length) {
 
   return static_cast<stb_uint>(state.out - out);
 }
+
+}  // namespace

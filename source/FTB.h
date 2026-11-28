@@ -16,11 +16,11 @@ enum class Encoding {
 
 enum class ConvertError {
   None,
-  FileOpen,  // could not open (missing, locked, directory, unrepresentable
-             // path)
-  FileSize,  // could not determine the file size
-  FileRead,  // read failed / file changed while reading
-  TooLarge,  // file exceeds kMaxInputSize
+  FileOpen,          // could not open (missing, locked, unrepresentable path)
+  NotRegularFile,    // a directory, FIFO, device or other non-regular file
+  FileSize,          // could not determine the file size
+  FileRead,          // read failed / file changed while reading
+  TooLarge,          // file exceeds kMaxInputSize
   InvalidArrayName,  // array_name is not a valid C identifier
   OutOfMemory,       // allocation failed
   Compress,          // compressor reported failure
