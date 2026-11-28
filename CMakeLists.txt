@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FileToByte VERSION 1.1.0 LANGUAGES CXX)
+project(FileToByte VERSION 1.2.0 LANGUAGES CXX)
 
 # Keep the C++ dialect portable: no compiler-specific extensions (-std=c++NN
 # rather than -std=gnu++NN). The standard itself is requested per-target below
