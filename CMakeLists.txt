@@ -58,7 +58,9 @@ if(WIN32)
   # for diagnostics). A normal int main() is retained: with the default
   # /SUBSYSTEM:WINDOWS the linker would look for WinMain, so point MSVC's entry
   # point at the CRT's mainCRTStartup instead of renaming main() with a macro.
-  # Mirrors the pattern documented by the VulkanWindow submodule.
+  # Mirrors the pattern used by VulkanWindow's demo and examples (see
+  # deps/VulkanWindow/CMakeLists.txt: WIN32_EXECUTABLE plus
+  # /ENTRY:mainCRTStartup).
   set_property(TARGET FileToByte PROPERTY WIN32_EXECUTABLE $<NOT:$<CONFIG:Debug>>)
   if(NOT MINGW)
     target_link_options(FileToByte PRIVATE
@@ -74,6 +76,11 @@ if(WIN32)
     "${CMAKE_CURRENT_BINARY_DIR}/FileToByte.rc"
     @ONLY)
   target_sources(FileToByte PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/FileToByte.rc")
+
+  # Native open/save dialogs (source/FileDialog.cpp): comdlg32 for
+  # GetOpenFileNameW/GetSaveFileNameW, ole32 for the worker thread's COM
+  # apartment.
+  target_link_libraries(FileToByte PRIVATE comdlg32 ole32)
 endif()
 
 # Unit tests (tests/ owns its own targets; included only when BUILD_TESTING is
